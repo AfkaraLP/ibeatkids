@@ -2,7 +2,7 @@
 
 ![the site, fully rendered](docs/screenshot.png)
 
-ibeatkids.com was a fan site for the minecraft youtuber gamerboy80. it's dead now, so i rebuilt it from the wayback machine (homepage from the 2025-08-14 snapshot, assets from the 2024-03-16 crawl) and stuck a backend behind it so the counters show real numbers instead of whatever the crawler happened to see last. the backend is written in [bend2](https://github.com/bendlang/bend) (2.0.38).
+ibeatkids.com was a fan site for the minecraft youtuber gamerboy80. it's dead now, so i rebuilt it from the wayback machine (homepage from the 2025-08-14 snapshot, assets from the 2024-03-16 crawl) and stuck a backend behind it so the counters show real numbers instead of whatever the crawler happened to see last. the backend started as a [bend2](https://github.com/bendlang/bend) (2.0.38) build and now lives in [blood](https://github.com/anomalyco/blood) (blood/ in this repo).
 
 the original frontend js polls a few json endpoints, so the server implements those with the exact response shapes the archived code expects. it only queries the public stuff:
 
@@ -14,12 +14,16 @@ if an upstream dies you get the last good response (`stale`), and if there's no 
 
 ## run
 
-you need the `bend` binary (`export PATH="$HOME/.bend/bin:$PATH"`) plus `curl` and `sh`, nothing else. `bend` type-checks everything and runs it on its bundled js runner, no build step.
+you need the `blood` toolchain (v0.0.24) plus `curl`, nothing else. build once, then run:
 
 ```sh
-bend main.bend
-bend main.bend -- -addr 127.0.0.1:16712   # flags go after the --
-IBEATKIDS_ADDR=127.0.0.1:16712 bend main.bend
+cd blood
+blood test                        # 27 unit tests
+blood build ibeatkids.main -o ibeatkids-blood
+cd ..
+./blood/ibeatkids-blood
+./blood/ibeatkids-blood -addr 127.0.0.1:16712
+IBEATKIDS_ADDR=127.0.0.1:16712 ./blood/ibeatkids-blood
 ```
 
 flags if you don't like the defaults (a flag beats the env var):
@@ -28,27 +32,21 @@ flags if you don't like the defaults (a flag beats the env var):
 - `-web` static root (default `web`)
 - `-data` where last-good responses get cached (default `data`)
 
-`bend tests/clock.bend` prints the date / number formatting checks.
-
 ### how it's put together
 
 ```
-main.bend           flags, the state loop, routing, the api handlers
-src/server.bend     http/1.1 over bend's own tcp, static files with the try_files fallback
-src/cache.bend      seed -> disk -> live state per source, last-good on failure, data/*.json
-src/upstream.bend   youtube rss + channel page scrape, twitch gql, fxtwitter
-src/download.bend   the mediafire resolver behind /download/shortsword
-src/fetch.bend      outbound https as background curl jobs
-src/json.bend       json parser + serializer
-src/clock.bend      rfc3339, http dates, "3 weeks ago", 687.0k, 163,777
-src/text.bend       string scanning (no regex engine, so every pattern is a little scanner)
+blood/clock.blood     rfc3339 (+ parse), "3 weeks ago", 687.0k, 163,777
+blood/text.blood      percent-escapes, path cleaning, html entities, json string scanning
+blood/upstream.blood  youtube rss + channel page scrape, twitch gql, fxtwitter, mediafire
+blood/store.blood     seed -> disk -> live state per source, last-good on failure, data/*.json
+blood/main.blood      flags, routing, the api handlers, static files, the refresh cadence
 ```
 
-it's a handful of computations on bend's event loop: one accepts connections, one owns the cache and spawns a handler per request, and three refreshers each hit their upstream every 5 minutes. bend has tcp but no tls, so https goes through `curl`. on the js runner a child process blocks the whole loop, so curl gets launched detached and the server just polls for its output file. a slow upstream never stalls the site.
+it's blood's `pkg/http` server over a shared state service: each request is handled in its own worker, and every data endpoint refreshes its source at most once per five minutes (worker-isolated, so a slow upstream never stalls the site). there is no regex engine, so every expected pattern is a little scanner; https goes through `curl`.
 
 ## deploy
 
-`deploy/` has a systemd unit and a caddy site block, both with placeholders to fill in. put your user and paths in the unit, point caddy at the listener, reload, done. the unit runs `bend main.bend` from the repo dir. it needs `PATH` to include `~/.bend/bin` and curl. the frontend refetches at most every 5 minutes (the `time` field is now + 5min and the js localStorage-caches off it), so that's the worst case lag on the numbers.
+`deploy/` has a systemd unit and a caddy site block, both with placeholders to fill in. put your user and paths in the unit, point caddy at the listener, reload, done. the unit runs the `blood/ibeatkids-blood` binary from the repo dir. it needs curl on the `PATH`. the frontend refetches at most every 5 minutes (the `time` field is now + 5min and the js localStorage-caches off it), so that's the worst case lag on the numbers.
 
 ## endpoints
 

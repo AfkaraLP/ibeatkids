@@ -1,0 +1,203 @@
+namespace ibeatkids
+
+// Wall-clock time and number formatting (the bend clock.bend port).
+//
+// A time is a u64 of milliseconds since the Unix epoch, with 0 standing for
+// Go's zero time.Time (0001-01-01T00:00:00Z).
+
+// Milliseconds since the epoch.
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 { 0 } else { (ns / 1_000_000).to_u64() }
+}
+
+fn day_ms() -> u64 { 86_400_000 }
+
+// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
+// days_from_civil; valid for every year from 1 on).
+fn days_from_civil(y: u64, m: u64, d: u64) -> u64 {
+    let early = m <= 2
+    let yy = y + 400 - (if early { 1 } else { 0 })
+    let era = yy / 400
+    let yoe = yy - era * 400
+    let mp = if early { m + 9 } else { m - 3 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    (era - 1) * 146_097 + doe - 719_468
+}
+
+// (year, month, day) for days since 1970-01-01.
+fn civil_from_days(z0: u64) -> (u64, u64, u64) {
+    let z = z0 + 719_468
+    let era = z / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+// Zero-padded decimal of width `w` (a no-op when the number is wider).
+fn pad(n: u64, w: u64) -> str {
+    let s = "$n"
+    if s.len() >= w { s } else {
+        let zeros = w - s.len()
+        let out = ""
+        for _ in 0..zeros { out.push("0") }
+        out.push(s)
+        out
+    }
+}
+
+// "2026-10-24T07:42:50" for a time in ms (no zone, no fraction).
+fn stamp(ms: u64) -> str {
+    let days = ms / day_ms()
+    let secs = ms % day_ms() / 1000
+    let (y, m, d) = civil_from_days(days)
+    "${pad(y, 4)}-${pad(m, 2)}-${pad(d, 2)}T${pad(secs / 3600, 2)}:${pad(secs % 3600 / 60, 2)}:${pad(secs % 60, 2)}"
+}
+
+fn zero_time() -> str { "0001-01-01T00:00:00Z" }
+
+// time.RFC3339 in UTC: "2026-10-24T07:42:50Z".
+pub fn rfc3339(ms: u64) -> str {
+    if ms == 0 { zero_time() } else { "${stamp(ms)}Z" }
+}
+
+// time.RFC3339Nano in UTC, at millisecond precision, trailing zeros of the
+// fraction dropped ("…:50.743Z", "…:50.7Z", "…:50Z").
+pub fn rfc3339_ms(ms: u64) -> str {
+    if ms == 0 { return zero_time() }
+    let f = pad(ms % 1000, 3)
+    loop {
+        if f.len() > 0 && f.byte(f.len() - 1) == 48 {
+            f = f[0..f.len() - 1].clone()
+        } else { break }
+    }
+    if f.len() == 0 { "${stamp(ms)}Z" } else { "${stamp(ms)}.${f}Z" }
+}
+
+// A u64 or None (std.num.parse_u64 fails instead of returning Result).
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    let v = try { std.num.parse_u64(s)? } catch { _ => return .None }
+    .Some(v)
+}
+
+// The digit sequence starting at byte `at` of width `w`, as a number.
+fn num_at(s: str, at: u64, w: u64) -> Option<u64> {
+    if at + w > s.len() { return .None }
+    parse_u64_opt(s[at..at + w])
+}
+
+// Leading decimal digits of `s` and the rest.
+fn digits_split(s: str) -> (str, str) {
+    let i = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b >= 48 && b <= 57 { i += 1 } else { break }
+    }
+    (s[0..i].clone(), s[i..].clone())
+}
+
+// The zone after the seconds (and fraction): (sign is minus, offset in ms).
+fn zone_of(z: str) -> (bool, u64) {
+    if z.len() < 5 { return (false, 0) }
+    // z starts with '+' or '-': "01:00" follows
+    let h = match parse_u64_opt(z[1..3]) {
+        .Some(v) => v
+        .None => return (false, 0)
+    }
+    let m = match parse_u64_opt(z[4..6]) {
+        .Some(v) => v
+        .None => return (false, 0)
+    }
+    let hm = h * 3600_000 + m * 60_000
+    match z.byte(0) {
+        43 => (false, hm)   // '+'
+        45 => (true, hm)    // '-'
+        _ => (false, 0)
+    }
+}
+
+// RFC 3339 ("2024-12-21T18:00:17+00:00", "2026-10-24T07:42:50.743519479Z")
+// to ms. Years before 1970 (Go's zero time) read as 0.
+pub fn parse_rfc3339_ms(s: str) -> Option<u64> {
+    let y = match num_at(s, 0, 4) { .Some(y) => y, .None => return .None }
+    if y < 1970 { return .Some(0) }
+    let mo = match num_at(s, 5, 2) { .Some(v) => v, .None => return .None }
+    let d = match num_at(s, 8, 2) { .Some(v) => v, .None => return .None }
+    let h = match num_at(s, 11, 2) { .Some(v) => v, .None => return .None }
+    let mi = match num_at(s, 14, 2) { .Some(v) => v, .None => return .None }
+    let se = match num_at(s, 17, 2) { .Some(v) => v, .None => return .None }
+    if s.len() < 19 { return .None }
+    let tail = s[19..]
+    let (frac_s, zone_s) = if tail.len() > 0 && tail.byte(0) == 46 {
+        let ds = digits_split(tail[1..])
+        (ds.0.clone(), tail[1 + ds.0.len()..].clone())
+    } else { ("", tail.clone()) }
+    let frac = if frac_s.len() == 0 { 0 } else {
+        let padded = if frac_s.len() >= 3 { frac_s[0..3].clone() } else {
+            let p = frac_s.clone()
+            loop {
+                if p.len() >= 3 { break }
+                p.push("0")
+            }
+            p
+        }
+        std.num.parse_u64(padded) ?? 0
+    }
+    let base = (days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se) * 1000 + frac
+    let (minus, off) = zone_of(zone_s)
+    if minus { .Some(base + off) } else { .Some(base - off) }
+}
+
+fn ago_unit(n: u64, name: str) -> str {
+    if n == 1 { "1 $name ago" } else { "$n ${name}s ago" }
+}
+
+// A YouTube-style relative time ("3 weeks ago"); "" for the zero time.
+pub fn ago(t: u64, now: u64) -> str {
+    if t == 0 { return "" }
+    if now <= t { return "just now" }
+    let d = now - t
+    let year = 365 * day_ms()
+    let month = 30 * day_ms()
+    let week = 7 * day_ms()
+    if d >= year { ago_unit(d / year, "year") }
+    else if d >= month { ago_unit(d / month, "month") }
+    else if d >= week { ago_unit(d / week, "week") }
+    else if d >= day_ms() { ago_unit(d / day_ms(), "day") }
+    else if d >= 3_600_000 { ago_unit(d / 3_600_000, "hour") }
+    else if d >= 60_000 { ago_unit(d / 60_000, "minute") }
+    else if d >= 1000 { ago_unit(d / 1000, "second") }
+    else { "just now" }
+}
+
+// n / unit to one decimal: (n * 10 / unit) rounded half up.
+fn tenths(n: u64, unit: u64) -> str {
+    let t = (n * 20 + unit) / (unit * 2)
+    "${t / 10}.${t % 10}"
+}
+
+// The original site's style: 712000 -> "712.0k", 1500000 -> "1.5M".
+pub fn abbrev(n: u64) -> str {
+    if n >= 1_000_000 { "${tenths(n, 1_000_000)}M" }
+    else if n >= 1000 { "${tenths(n, 1000)}k" }
+    else { "$n" }
+}
+
+// 188291 -> "188,291".
+pub fn commas(n: u64) -> str {
+    let s = "$n"
+    let l = s.len()
+    let out = ""
+    for i in 0..l {
+        if i > 0 && (l - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    out
+}

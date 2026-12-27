@@ -1,0 +1,445 @@
+namespace ibeatkids
+
+// The server: flags, routing, the API handlers and static files (the bend
+// main.bend + server.bend port, over blood's pkg/http). The refresh cadence
+// is lazy: every data endpoint refreshes its source at most once per five
+// minutes, in the request's own worker, and otherwise serves the last good
+// value.
+
+pub struct Config { web: str, data: str }
+
+// Read-only server configuration, filled before serving starts.
+pub shareable service CfgSvc {
+    fn put(move c: Config)
+    fn get() -> Config
+}
+
+pub layer CfgSvc.Memory: CfgSvc {
+    let cell: std.sync.Shared<std.sync.Mutex<Option<Config>>> =
+        std.sync.Shared.new_mutex<Option<Config>>(.None)
+
+    fn put(move c: Config) {
+        std.sync.Shared.with_mutex(cell, { mut slot => {
+            let _old = std.mem.replace(mut slot, .Some(c))
+        }})
+    }
+
+    fn get() -> Config {
+        std.sync.Shared.with_mutex(cell, { slot => match slot.clone() {
+            .Some(c) => c
+            .None => Config { web: "web", data: "data" }
+        }})
+    }
+}
+
+// ---- flags ----
+
+// -addr X, --addr X, -addr=X (and the same for -web, -data); IBEATKIDS_ADDR
+// fills the default. std.os.args()[0] is the first argument, not the program.
+fn addr_default() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("IBEATKIDS_ADDR") {
+        .Some(v) if v.len() > 0 => v
+        _ => "127.0.0.1:16711"
+    }
+}
+
+// -addr X, --addr X, -addr=X (and the same for -web, -data); IBEATKIDS_ADDR
+// fills the default. std.os.args()[0] is the first argument, not the program.
+fn parse_opts() -> (Config, u16) needs { std.sys.Env } {
+    let addr = addr_default()
+    let web = "web"
+    let data = "data"
+    let pending = ""
+    for a in std.os.args() {
+        if pending.len() > 0 {
+            match pending {
+                "addr" => addr = a.clone()
+                "web" => web = a.clone()
+                "data" => data = a.clone()
+                _ => {}
+            }
+            pending = ""
+            continue
+        }
+        if !a.starts_with("-") { continue }
+        let name_eq = if a.starts_with("--") { a[2..].clone() } else { a[1..].clone() }
+        let (name, val) = split_once(name_eq, "=")
+        if name_eq.contains("=") {
+            match name {
+                "addr" => addr = val.clone()
+                "web" => web = val.clone()
+                "data" => data = val.clone()
+                _ => {}
+            }
+        } else {
+            pending = name
+        }
+    }
+    let port = match parse_u64_opt(after(addr, ":")) {
+        .Some(n) => n.to_u16()
+        .None => 16711u16
+    }
+    (Config { web, data }, port)
+}
+
+// ---- responses ----
+
+fn text_error(status: u16, msg: str) -> http.Response {
+    http.Response {
+        status
+        content_type: "text/plain; charset=utf-8"
+        headers: "X-Content-Type-Options: nosniff\r\n"
+        body: .Text("${msg}\n")
+    }
+}
+
+fn not_found() -> http.Response { text_error(404, "404 page not found") }
+
+fn redirect(url: str) -> http.Response {
+    http.Response {
+        status: 302
+        content_type: "text/html; charset=utf-8"
+        headers: "Cache-Control: no-store\r\nLocation: ${url}\r\n"
+        body: .Text("<a href=\"${html_escape(url)}\">Found</a>.\n\n")
+    }
+}
+
+// An API answer: JSON plus the X-Upstream-* headers telling live, stale and
+// seed apart.
+fn api_response(body: str, src: Src) -> http.Response {
+    let headers = "X-Upstream-Status: ${src.status}\r\n"
+    if src.fetched != 0 {
+        headers.push("X-Upstream-Fetched: ${rfc3339(src.fetched)}\r\n")
+    }
+    http.Response {
+        status: 200
+        content_type: "application/json; charset=utf-8"
+        headers
+        body: .Text("${body}\n")
+    }
+}
+
+// ---- the API payloads ----
+
+fn thumb_of(id: str) -> str {
+    if id.len() == 0 { "" } else { "https://i.ytimg.com/vi/${id}/hqdefault.jpg" }
+}
+
+fn yt_of(src: Src) -> YtData {
+    match src.payload {
+        .Youtube(d) => d.clone()
+        _ => YtData { channel: empty_channel(), video: empty_video() }
+    }
+}
+
+fn twitch_of(src: Src) -> TwitchData {
+    match src.payload {
+        .Twitch(d) => d
+        _ => TwitchData { followers: 0, live: false, viewers: 0 }
+    }
+}
+
+fn twitter_of(src: Src) -> TwitterData {
+    match src.payload {
+        .Twitter(d) => d
+        _ => TwitterData { followers: 0 }
+    }
+}
+
+fn youtube_json(move d: YtData, now: u64) -> J {
+    let v = d.video
+    let c = d.channel
+    j_o([
+        ("channel", j_o([
+            ("name", .S(c.name)),
+            ("subscribers", .S("${c.subscribers}")),
+            ("subscribersText", .S("${abbrev(c.subscribers)} subscribers")),
+            ("description", .S(c.description)),
+            ("thumbnail", .S(c.thumbnail)),
+        ])),
+        ("video", j_o([
+            ("title", .S(v.title)),
+            ("description", .S(v.description)),
+            ("thumbnail", .S(thumb_of(v.id))),
+            ("published", .S(rfc3339(v.published_ms))),
+            ("publishedText", .S(ago(v.published_ms, now))),
+            ("views", .S("${v.views}")),
+            ("viewsText", .S("${abbrev(v.views)} views")),
+            ("id", .S(v.id)),
+        ])),
+        ("time", .N(now + refresh_ms())),
+    ])
+}
+
+fn latest_json(move d: YtData, now: u64) -> J {
+    let v = d.video
+    j_o([
+        ("title", .S(v.title)),
+        ("id", .S(v.id.clone())),
+        ("url", .S("https://www.youtube.com/watch?v=${v.id}")),
+        ("thumbnail", .S(thumb_of(v.id))),
+        ("viewCount", .N(v.views)),
+        ("viewCountText", .S("${commas(v.views)} views")),
+        ("published", .S(rfc3339(v.published_ms))),
+        ("publishedText", .S(ago(v.published_ms, now))),
+        ("cache_refresh_in", .N(refresh_ms())),
+    ])
+}
+
+fn twitter_json(d: TwitterData, now: u64) -> J {
+    j_o([
+        ("username", .S("gamerboy8O")),
+        ("followers", .N(d.followers)),
+        ("followersText", .S("${abbrev(d.followers)} followers")),
+        ("time", .N(now + refresh_ms())),
+    ])
+}
+
+fn twitch_json(d: TwitchData, now: u64) -> J {
+    j_o([
+        ("totalfollowers", .N(d.followers)),
+        ("followersText", .S("${abbrev(d.followers)} followers")),
+        ("time", .N(now + refresh_ms())),
+    ])
+}
+
+// Never claims "live" from stale data.
+fn islive_json(d: TwitchData, status: str, now: u64) -> J {
+    let on = d.live && status == "live"
+    j_o([
+        ("islive", .B(on)),
+        ("viewers", .N(if on { d.viewers } else { 0 })),
+        ("time", .N(now + refresh_ms())),
+    ])
+}
+
+// ---- refreshing ----
+
+// Refreshes `name` if it is due (at most one refresh per refresh_ms); the
+// result is folded into the store and persisted on success.
+fn ensure_fresh(name: str, now: u64)
+        needs { Store, CfgSvc, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    if !Store.claim(name, now) { return }
+    let prev = Store.get()
+    let prev_src = match name {
+        "youtube" => prev.youtube
+        "twitch" => prev.twitch
+        _ => prev.twitter
+    }
+    let (src, line, save) = match name {
+        "youtube" => {
+            let (rss, channel) = fetch_youtube()
+            let merged = merge_youtube(prev_src, move rss, move channel)
+            apply(prev_src, merged, now)
+        }
+        "twitch" => {
+            let r: Result<Fresh, str> = match fetch_twitch() {
+                .Ok(d) => .Ok(Fresh { payload: .Twitch(d), upstream: "twitch-gql" })
+                .Err(e) => .Err(e)
+            }
+            apply(prev_src, r, now)
+        }
+        _ => {
+            let r: Result<Fresh, str> = match fetch_twitter() {
+                .Ok(d) => .Ok(Fresh { payload: .Twitter(d), upstream: "fxtwitter" })
+                .Err(e) => .Err(e)
+            }
+            apply(prev_src, r, now)
+        }
+    }
+    std.sys.Stdio.eprintln(line)
+    if save { persist(src) }
+    Store.put_src(name, src)
+}
+
+// ---- the app ----
+
+pub layer Api.App: http.App needs { CfgSvc, Store, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/youtube", 1)?
+        b.add(.Get, "/api/youtube/latestvideo", 2)?
+        b.add(.Get, "/api/twitter", 3)?
+        b.add(.Get, "/api/twitch", 4)?
+        b.add(.Get, "/api/twitch/islive", 5)?
+        b.add(.Get, "/api/status", 6)?
+        b.add(.Get, "/download/shortsword", 7)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let t0 = now_ms()
+        let method = req.method()
+        let is_get = method is .Get || method is .Head
+        let path = req_path(req)
+        let resp = if is_get {
+            match req.route_id {
+                1 => { ensure_fresh("youtube", now_ms())
+                    let st = Store.get()
+                    api_response(j_to_str(youtube_json(yt_of(st.youtube), now_ms())), st.youtube) }
+                2 => { ensure_fresh("youtube", now_ms())
+                    let st = Store.get()
+                    api_response(j_to_str(latest_json(yt_of(st.youtube), now_ms())), st.youtube) }
+                3 => { ensure_fresh("twitter", now_ms())
+                    let st = Store.get()
+                    api_response(j_to_str(twitter_json(twitter_of(st.twitter), now_ms())), st.twitter) }
+                4 => { ensure_fresh("twitch", now_ms())
+                    let st = Store.get()
+                    api_response(j_to_str(twitch_json(twitch_of(st.twitch), now_ms())), st.twitch) }
+                5 => { ensure_fresh("twitch", now_ms())
+                    let st = Store.get()
+                    api_response(j_to_str(islive_json(twitch_of(st.twitch), st.twitch.status, now_ms())), st.twitch) }
+                6 => {
+                    let st = Store.get()
+                    http.Response {
+                        status: 200
+                        content_type: "application/json; charset=utf-8"
+                        headers: ""
+                        body: .Text("${j_to_pretty(j_o([
+                            ("twitch", status_json(st.twitch)),
+                            ("twitter", status_json(st.twitter)),
+                            ("youtube", status_json(st.youtube)),
+                        ]))}\n")
+                    }
+                }
+                7 => pack_response()
+                _ => static_response(path)
+            }
+        } else {
+            text_error(405, "Method Not Allowed")
+        }
+        // The API and download paths log like the bend server did.
+        if path.starts_with("/api/") || path.starts_with("/download/") {
+            let dt = now_ms() - t0
+            std.sys.Stdio.eprintln("${method_to_str(method)} $path $dt ms")
+        }
+        resp
+    }
+}
+
+fn method_to_str(m: http.Method) -> str {
+    match m {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Put => "PUT"
+        .Delete => "DELETE"
+        .Patch => "PATCH"
+        .Options => "OPTIONS"
+        .Connect => "CONNECT"
+        .Trace => "TRACE"
+        .Query => "QUERY"
+    }
+}
+
+fn req_path(req: http.Request) -> str {
+    let bytes = http.Request.path(req)
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(bytes)
+    b.to_str() ?? ""
+}
+
+// The texture pack: reuse a link younger than its TTL, else resolve a fresh
+// one; a failed resolve falls back to the MediaFire page.
+fn pack_response() -> http.Response
+        needs { Store, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let now = now_ms()
+    let st = Store.get()
+    if st.pack_link.len() > 0 && now >= st.pack_at && now - st.pack_at < pack_link_ttl() {
+        return redirect(st.pack_link)
+    }
+    match resolve_pack() {
+        .Ok(link) => {
+            Store.put_pack(link.clone(), now)
+            redirect(link)
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("texture pack: ${e}; falling back to MediaFire page")
+            redirect(pack_page_url())
+        }
+    }
+}
+
+// ---- static files ----
+
+fn content_type_of(path: str) -> str {
+    match ext_of(path) {
+        "html" => "text/html; charset=utf-8"
+        "css" => "text/css; charset=utf-8"
+        "js" => "text/javascript; charset=utf-8"
+        "json" => "application/json"
+        "png" => "image/png"
+        "jpg" => "image/jpeg"
+        "jpeg" => "image/jpeg"
+        "gif" => "image/gif"
+        "webp" => "image/webp"
+        "svg" => "image/svg+xml"
+        "ico" => "image/vnd.microsoft.icon"
+        "ttf" => "font/ttf"
+        "woff" => "font/woff"
+        "woff2" => "font/woff2"
+        "txt" => "text/plain; charset=utf-8"
+        "xml" => "text/xml; charset=utf-8"
+        _ => "application/octet-stream"
+    }
+}
+
+// A regular file's bytes, or None (missing files and directories alike).
+fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return .None }
+    .Some(bytes)
+}
+
+// The old Caddy config: try_files {path} {path}.html {path}/index.html
+// /index.html. Under /api/ only exact files count, and they are JSON (the
+// archived API files have no extension).
+fn static_response(raw_path: str) -> http.Response needs { CfgSvc, std.sys.Fs } {
+    let cfg = CfgSvc.get()
+    let p = clean_path(pct_decode(raw_path))
+    if p.starts_with("/api/") {
+        return match read_file("${cfg.web}${p}") {
+            .Some(bytes) => http.Response {
+                status: 200
+                content_type: "application/json; charset=utf-8"
+                headers: ""
+                body: .Bytes(bytes)
+            }
+            .None => text_error(404, "{\"error\":\"not found\"}")
+        }
+    }
+    let candidates = [p, "${p}.html", "${p}/index.html", "/index.html"]
+    for c in candidates {
+        if read_file("${cfg.web}${c}") is .Some(bytes) {
+            return http.Response {
+                status: 200
+                content_type: content_type_of(c)
+                headers: ""
+                body: .Bytes(bytes)
+            }
+        }
+    }
+    not_found()
+}
+
+// ---- startup ----
+
+fn serve(port: u16) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    let listener = http.listen(port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock,
+        std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Signals }
+        fails { std.sys.IoError, http.RouteConflict } {
+    let opts = parse_opts()
+    let cfg = opts.0
+    let port = opts.1
+    provide { CfgSvc.Memory, Store.Memory, Api.App } {
+        CfgSvc.put(cfg.clone())
+        Store.init(load_state(cfg.data))
+        std.sys.Stdio.eprintln("listening on 127.0.0.1:$port, serving ${cfg.web}")
+        serve(port)?
+    }
+}

@@ -1,0 +1,62 @@
+namespace ibeatkids
+
+test "percent escapes decode at the byte level" {
+    assert pct_decode("/a%20b") == "/a b"
+    assert pct_decode("/plain") == "/plain"
+    assert pct_decode("/%zz") == "/%zz"
+    assert pct_decode("/%2Fx") == "//x"
+    assert pct_decode("/truncated%2") == "/truncated%2"
+}
+
+test "clean_path drops empty, dot and dot-dot segments" {
+    assert clean_path("/") == "/"
+    assert clean_path("/a/b") == "/a/b"
+    assert clean_path("/a/../b") == "/b"
+    assert clean_path("./a/./b/") == "/a/b"
+    assert clean_path("/a/../../b") == "/b"
+    assert clean_path("") == "/"
+}
+
+test "ext_of reads the last extension, lowercased" {
+    assert ext_of("/a/b/c.HTML") == "html"
+    assert ext_of("/a/b/c") == ""
+    assert ext_of("/a.PNG") == "png"
+    // after the last dot, dotfiles included (bend's ext.go behavior)
+    assert ext_of("/a.d/.hidden") == "hidden"
+    assert ext_of("x.tar.gz") == "gz"
+}
+
+test "html escape and entity unescape round-trip the usual five" {
+    assert html_escape("<a href=\"x\">&'</a>") == "&lt;a href=&#34;x&#34;&gt;&amp;&#39;&lt;/a&gt;"
+    assert unescape("a&amp;b") == "a&b"
+    assert unescape("&#39;") == "'"
+    assert unescape("&#x2F;") == "/"
+    assert unescape("&nbsp;") == " "
+    assert unescape("a & b") == "a & b"
+    assert unescape("unknown &thing; stays") == "unknown &thing; stays"
+}
+
+test "json string scanning finds escaped bodies" {
+    let s = "prefix\"ab\\\"c\"tail"
+    if jstr_raw(s, 7) is .Some((raw, past)) {
+        assert raw == "ab\\\"c"
+        assert past == 13
+        assert jstr_decode(raw) == "ab\"c"
+    } else {
+        assert false
+    }
+    assert jstr_raw("no quote", 0) is .None
+    // quoting makes any text valid JSON, so it comes back as itself
+    assert jstr_decode("bad") == "bad"
+}
+
+test "seek, until and after split on the first occurrence" {
+    assert seek("a<b>c", "<b>") == .Some("c")
+    assert seek("abc", "<b>") is .None
+    assert until("a|b", "|") == "a"
+    assert until("a|b", "x") == "a|b"
+    assert after("a|b", "|") == "b"
+    assert after("a|b", "x") == ""
+    assert split_once("1.2.3", ".") == ("1", "2.3")
+    assert split_once("123", ".") == ("123", "")
+}

@@ -1,0 +1,272 @@
+namespace ibeatkids
+
+// Text utilities (the bend text.bend port): percent-escapes, path cleaning,
+// HTML entities and JSON string scanning. Scans are byte-based; every
+// delimiter this module looks for is ASCII, so slicing stays on UTF-8
+// boundaries.
+
+// The byte a "%XX" stands for, from two hex digits (uppercase or lowercase).
+fn hex_pair(a: u8, b: u8) -> Option<u8> {
+    match (hex_digit(a), hex_digit(b)) {
+        (.Some(x), .Some(y)) => .Some(x * 16 + y)
+        _ => .None
+    }
+}
+
+fn hex_digit(c: u8) -> Option<u8> {
+    if c >= 48 && c <= 57 { .Some(c - 48) }
+    else if c >= 97 && c <= 102 { .Some(c - 87) }
+    else if c >= 65 && c <= 70 { .Some(c - 55) }
+    else { .None }
+}
+
+// %XX escapes in a path; an invalid escape keeps its '%'.
+pub fn pct_decode(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.new()
+    let i = 0
+    loop {
+        if i >= n { break }
+        if s.byte(i) == 37 && i + 2 < n {
+            match hex_pair(s.byte(i + 1), s.byte(i + 2)) {
+                .Some(v) => {
+                    out.push_byte(v)
+                    i += 3
+                    continue
+                }
+                .None => {}
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() ?? s
+}
+
+// path.Clean("/" + p): no empty, "." or ".." segments, no trailing slash.
+pub fn clean_path(p: str) -> str {
+    let segs = p.split("/")
+    let keep: Vec<str> = []
+    for seg in segs {
+        if seg.len() == 0 || seg == "." { continue }
+        if seg == ".." {
+            // pop only fails on an empty Vec, which the len check rules out
+            if keep.len() > 0 { let _dropped = try { keep.pop()? } catch { std.NotFound { .. } => "" } }
+            continue
+        }
+        keep.push(seg.clone())
+    }
+    let out = ""
+    for seg in keep {
+        out.push("/")
+        out.push(seg)
+    }
+    if out.len() == 0 { "/" } else { out }
+}
+
+// The extension of the last path segment, lowercased, without the dot.
+pub fn ext_of(s: str) -> str {
+    // stop at the last '/'
+    let slash = last_index(s, "/")
+    let seg = if slash is .Some(i) { s[i + 1..] } else { s }
+    let dot = last_index(seg, ".")
+    match dot {
+        .Some(i) => lower(seg[i + 1..].clone())
+        .None => ""
+    }
+}
+
+// The last byte-index of `needle` in `s`.
+pub fn last_index(s: str, needle: str) -> Option<u64> {
+    if needle.len() == 0 || needle.len() > s.len() { return .None }
+    let max = s.len() - needle.len()
+    let first = needle.byte(0)
+    let i = max + 1
+    loop {
+        if i == 0 { return .None }
+        i -= 1
+        if s.byte(i) != first { continue }
+        let span = s[i..i + needle.len()]
+        if span == needle { return .Some(i) }
+    }
+}
+
+fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        if b >= 65 && b <= 90 { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? s
+}
+
+pub fn html_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        .replace("\"", "&#34;").replace("'", "&#39;")
+}
+
+fn utf8_push(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 128 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        out.push_byte((192 | cp >> 6).to_u8())
+        out.push_byte((128 | cp & 63).to_u8())
+    } else if cp < 65536 {
+        out.push_byte((224 | cp >> 12).to_u8())
+        out.push_byte((128 | (cp >> 6) & 63).to_u8())
+        out.push_byte((128 | cp & 63).to_u8())
+    } else {
+        out.push_byte((240 | cp >> 18).to_u8())
+        out.push_byte((128 | (cp >> 12) & 63).to_u8())
+        out.push_byte((128 | (cp >> 6) & 63).to_u8())
+        out.push_byte((128 | cp & 63).to_u8())
+    }
+}
+
+// A hex digit's value.
+fn hex_digit_val(c: u8) -> Option<u64> {
+    if c >= 48 && c <= 57 { .Some((c - 48).to_u64()) }
+    else if c >= 97 && c <= 102 { .Some((c - 87).to_u64()) }
+    else if c >= 65 && c <= 70 { .Some((c - 55).to_u64()) }
+    else { .None }
+}
+
+// A hexadecimal number (for &#x2F; and friends).
+fn hex_read(s: str) -> Option<u32> {
+    if s.len() == 0 { return .None }
+    let n = try { std.num.parse_u64(s)? } catch { _ => return .None }
+    if n > 0x10FFFF { return .None }
+    .Some(n.to_u32())
+}
+
+fn hex_u64(s: str) -> Option<u32> {
+    if s.len() == 0 { return .None }
+    let n: u64 = 0
+    for b in std.bytes.of_str(s) {
+        let v = match hex_digit_val(b) {
+            .Some(v) => v
+            .None => return .None
+        }
+        n = n * 16 + v
+        if n > 0x10FFFF { return .None }
+    }
+    .Some(n.to_u32())
+}
+
+// The character an entity body (between & and ;) stands for.
+fn entity_code(body: str) -> Option<u32> {
+    if body.len() == 0 { return .None }
+    if body.byte(0) == 35 {
+        let rest = body[1..]
+        if rest.len() == 0 { return .None }
+        if rest.byte(0) == 120 || rest.byte(0) == 88 { return hex_u64(rest[1..]) }
+        return match parse_u64_opt(rest) {
+            .Some(n) if n <= 0x10FFFF => .Some(n.to_u32())
+            _ => .None
+        }
+    }
+    match body {
+        "amp" => .Some(38)
+        "lt" => .Some(60)
+        "gt" => .Some(62)
+        "quot" => .Some(34)
+        "apos" => .Some(39)
+        "nbsp" => .Some(160)
+        _ => .None
+    }
+}
+
+// At most 10 chars between '&' and ';'.
+fn entity_body(s: str) -> Option<str> {
+    let lim = if s.len() < 11 { s.len() } else { 11 }
+    for i in 0..lim {
+        if s.byte(i) == 59 {
+            if i == 0 { return .None }
+            return .Some(s[0..i].clone())
+        }
+    }
+    .None
+}
+
+// Decodes HTML / XML character references (&amp;, &#39;, &#x2F;, ...).
+// Anything that does not name a character keeps its '&'.
+pub fn unescape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0
+    loop {
+        if i >= s.len() { break }
+        if s.byte(i) == 38 {
+            match entity_body(s[i + 1..]) {
+                .Some(body) => {
+                    match entity_code(body) {
+                        .Some(cp) => {
+                            utf8_push(mut out, cp)
+                            i += 1 + body.len() + 1
+                            continue
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        utf8_push(mut out, s.byte(i).to_u32())
+        i += 1
+    }
+    out.to_str() ?? s
+}
+
+// The raw text of a JSON string body: `start` sits just past the opening
+// quote; returns (raw, index just past the closing quote).
+pub fn jstr_raw(s: str, start: u64) -> Option<(str, u64)> {
+    let i = start
+    loop {
+        if i >= s.len() { return .None }
+        let b = s.byte(i)
+        if b == 92 { i += 2; continue }   // backslash skips one escaped byte
+        if b == 34 { return .Some((s[start..i].clone(), i + 1)) }
+        i += 1
+    }
+}
+
+// A JSON string body decoded ("" when it does not parse, as bend did).
+pub fn jstr_decode(raw: str) -> str {
+    let quoted = "\""
+    quoted.push(raw)
+    quoted.push("\"")
+    let s = try { std.json.decode<str>(quoted)? } catch { _ => return "" }
+    s
+}
+
+// The byte-index of the first `needle`, if any.
+pub fn find_opt(s: str, needle: str) -> Option<u64> {
+    let i = try { s.find(needle)? } catch { _ => return .None }
+    .Some(i)
+}
+
+// What follows the first occurrence of `needle`, if any.
+pub fn seek(s: str, needle: str) -> Option<str> {
+    match find_opt(s, needle) {
+        .Some(i) => .Some(s[i + needle.len()..].clone())
+        .None => .None
+    }
+}
+
+// The text before the first `sep` (all of it if there is none).
+pub fn until(s: str, sep: str) -> str {
+    match find_opt(s, sep) {
+        .Some(i) => s[0..i].clone()
+        .None => s.clone()
+    }
+}
+
+// The text after the first `sep` ("" if there is none).
+pub fn after(s: str, sep: str) -> str {
+    match find_opt(s, sep) {
+        .Some(i) => s[i + sep.len()..].clone()
+        .None => ""
+    }
+}
+
+pub fn starts_with_digit(s: str) -> bool {
+    s.len() > 0 && s.byte(0) >= 48 && s.byte(0) <= 57
+}

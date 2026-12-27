@@ -1,0 +1,52 @@
+namespace ibeatkids
+
+test "rfc3339 formats the zero time like Go" {
+    assert rfc3339(0) == "0001-01-01T00:00:00Z"
+    assert rfc3339_ms(0) == "0001-01-01T00:00:00Z"
+}
+
+test "rfc3339 stamps seconds and trims the fraction" {
+    // 2026-10-24T07:42:50Z
+    let ms = parse_rfc3339_ms("2026-10-24T07:42:50Z") ?? 0
+    assert rfc3339(ms) == "2026-10-24T07:42:50Z"
+    assert rfc3339_ms(ms) == "2026-10-24T07:42:50Z"
+    // …:50.743Z and …:50.7Z
+    assert rfc3339_ms(ms + 743) == "2026-10-24T07:42:50.743Z"
+    assert rfc3339_ms(ms + 700) == "2026-10-24T07:42:50.7Z"
+}
+
+test "parse_rfc3339_ms reads offsets and fractions" {
+    assert parse_rfc3339_ms("2024-12-21T18:00:17+00:00") == parse_rfc3339_ms("2024-12-21T18:00:17Z")
+    assert parse_rfc3339_ms("2026-11-06T22:05:00Z") is .Some(_)
+    let t = parse_rfc3339_ms("2026-11-06T23:05:00+01:00") ?? 0
+    assert rfc3339(t) == "2026-11-06T22:05:00Z"
+    // Years before 1970 (Go's zero time) read as 0.
+    assert parse_rfc3339_ms("0001-01-01T00:00:00Z") == .Some(0)
+    assert parse_rfc3339_ms("garbage") is .None
+}
+
+test "ago speaks YouTube-style" {
+    let now = 1_700_000_000_000
+    assert ago(0, now) == ""
+    assert ago(now, now) == "just now"
+    assert ago(now - 1000, now) == "1 second ago"
+    assert ago(now - 2000, now) == "2 seconds ago"
+    assert ago(now - 90_000, now) == "1 minute ago"
+    assert ago(now - 3_600_000, now) == "1 hour ago"
+    assert ago(now - 86_400_000, now) == "1 day ago"
+    assert ago(now - 7 * 86_400_000, now) == "1 week ago"
+    assert ago(now - 30 * 86_400_000, now) == "1 month ago"
+    assert ago(now - 365 * 86_400_000, now) == "1 year ago"
+    assert ago(now - 21 * 86_400_000, now) == "3 weeks ago"
+}
+
+test "abbrev and commas match the original site" {
+    assert abbrev(712_000) == "712.0k"
+    assert abbrev(1_500_000) == "1.5M"
+    assert abbrev(687_000) == "687.0k"
+    assert abbrev(999) == "999"
+    assert abbrev(1000) == "1.0k"
+    assert commas(188_291) == "188,291"
+    assert commas(163_777) == "163,777"
+    assert commas(1) == "1"
+}

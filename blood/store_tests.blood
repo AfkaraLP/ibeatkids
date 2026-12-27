@@ -1,0 +1,169 @@
+namespace ibeatkids
+
+fn yt_src(move payload: Payload) -> Src {
+    Src { payload, fetched: 1_700_000_000_000, upstream: "old", status: "live",
+          last_err: "", last_try: 1_700_000_000_000 }
+}
+
+test "merge_youtube folds the rss video and the page channel" {
+    let prev = yt_src(.Youtube(YtData {
+        channel: Channel { name: "old name", subscribers: 1, description: "d", thumbnail: "t" }
+        video: empty_video()
+    }))
+    let video = parse_rss(RSS_FIXTURE)
+    let channel = parse_channel_page(PAGE_FIXTURE)
+    if merge_youtube(prev, video, channel) is .Ok(fresh) {
+        assert fresh.upstream == "rss+channel-page"
+        if fresh.payload is .Youtube(d) {
+            assert d.video.id == "bkQnW7y9Iqg"
+            assert d.channel.subscribers == 1_200_000
+            assert d.channel.description == "i play bedwars"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "merge_youtube keeps the last good channel when the page fails" {
+    let prev = yt_src(.Youtube(YtData {
+        channel: Channel { name: "old name", subscribers: 712_000, description: "d", thumbnail: "t" }
+        video: empty_video()
+    }))
+    let video = parse_rss(RSS_FIXTURE)
+    let channel: Result<Channel, str> = .Err("subscriber count not found")
+    if merge_youtube(prev, video, channel) is .Ok(fresh) {
+        // partial success names what worked and what did not
+        assert fresh.upstream == "rss (partial: channel page: subscriber count not found)"
+        if fresh.payload is .Youtube(d) {
+            // the feed's title wins over the old channel name
+            assert d.channel.name == "gamerboy80"
+            assert d.channel.subscribers == 712_000
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "merge_youtube fails when both halves fail" {
+    let prev = yt_src(.Youtube(YtData { channel: empty_channel(), video: empty_video() }))
+    let v: Result<RssItem, str> = .Err("no feed")
+    let c: Result<Channel, str> = .Err("no page")
+    assert merge_youtube(prev, v, c) is .Err("rss: no feed\nchannel page: no page")
+}
+
+test "apply folds success into live and failure into stale" {
+    let src = yt_src(.Youtube(YtData { channel: empty_channel(), video: empty_video() }))
+    let fresh = Fresh { payload: .Youtube(YtData { channel: empty_channel(), video: empty_video() }),
+                        upstream: "rss+channel-page" }
+    let (ok_src, ok_line, ok_save) = apply(src.clone(), .Ok(fresh), 5_000_000)
+    assert ok_src.status == "live"
+    assert ok_src.fetched == 5_000_000
+    assert ok_save
+    assert ok_line == "youtube: refreshed via rss+channel-page"
+
+    let (bad_src, bad_line, bad_save) = apply(src, .Err("no feed"), 5_000_000)
+    assert bad_src.status == "stale"
+    assert bad_src.last_err == "no feed"
+    assert bad_src.payload is .Youtube(_)
+    assert !bad_save
+    assert bad_line == "youtube: refresh failed (serving stale): no feed"
+
+    // a seed stays seed on failure
+    let seeded = Src { payload: empty_payload("youtube"), fetched: 0, upstream: "",
+                       status: "seed", last_err: "", last_try: 0 }
+    let (s, _, _) = apply(seeded, .Err("x"), 1)
+    assert s.status == "seed"
+}
+
+test "state_json round-trips through the cache loader" {
+    let src = Src {
+        payload: .Twitch(TwitchData { followers: 188_291, live: true, viewers: 4213 })
+        fetched: parse_rfc3339_ms("2026-12-27T12:34:56.700Z") ?? 0
+        upstream: "twitch-gql"
+        status: "live"
+        last_err: ""
+        last_try: 0
+    }
+    let text = state_json(src)
+    if parse_rfc3339_ms("2026-12-27T12:34:56.700Z") is .Some(0) { assert false }
+    // the pretty shape matches the bend server's file layout
+    assert text.contains("\"fetchedAt\": \"2026-12-27T12:34:56.7Z\"")
+    assert text.contains("\"followers\": 188291")
+    assert text.contains("\"live\": true")
+    assert text.starts_with("{\n  \"data\": {")
+}
+
+test "status_json omits empty upstream and lastError" {
+    let src = Src { payload: empty_payload("twitter"), fetched: 1000, upstream: "",
+                    status: "seed", last_err: "", last_try: 2000 }
+    assert j_to_str(status_json(src)) ==
+        "{\"status\":\"seed\",\"fetchedAt\":\"1970-01-01T00:00:01Z\",\"lastTry\":\"1970-01-01T00:00:02Z\"}"
+}
+
+test "the api payloads keep the archived response shapes" {
+    let d = YtData {
+        channel: Channel { name: "gamerboy80", subscribers: 712_000, description: "desc", thumbnail: "thumb" }
+        video: Video { id: "abc", title: "t", description: "vdesc",
+                       published_ms: parse_rfc3339_ms("2024-03-04T18:00:30Z") ?? 0, views: 57_840 }
+    }
+    let now = 1_709_568_030_000
+    let yt = j_to_str(youtube_json(d.clone(), now))
+    assert yt.contains("\"subscribers\":\"712000\"")
+    assert yt.contains("\"subscribersText\":\"712.0k subscribers\"")
+    assert yt.contains("\"thumbnail\":\"https://i.ytimg.com/vi/abc/hqdefault.jpg\"")
+    assert yt.contains("\"publishedText\":\"just now\"")
+    assert yt.contains("\"time\":${now + 300_000}")
+
+    let latest = j_to_str(latest_json(d, now))
+    assert latest.contains("\"url\":\"https://www.youtube.com/watch?v=abc\"")
+    assert latest.contains("\"viewCount\":57840")
+    assert latest.contains("\"viewCountText\":\"57,840 views\"")
+    assert latest.contains("\"cache_refresh_in\":300000")
+
+    let tw = j_to_str(twitter_json(TwitterData { followers: 687_000 }, now))
+    assert tw == "{\"username\":\"gamerboy8O\",\"followers\":687000,\"followersText\":\"687.0k followers\",\"time\":${now + 300_000}}"
+
+    let tj = j_to_str(twitch_json(TwitchData { followers: 188_291, live: true, viewers: 4213 }, now))
+    assert tj == "{\"totalfollowers\":188291,\"followersText\":\"188.3k followers\",\"time\":${now + 300_000}}"
+
+    // islive never claims live from stale data
+    let il = j_to_str(islive_json(TwitchData { followers: 1, live: true, viewers: 42 }, "stale", now))
+    assert il.contains("\"islive\":false")
+    assert il.contains("\"viewers\":0")
+    let il2 = j_to_str(islive_json(TwitchData { followers: 1, live: true, viewers: 42 }, "live", now))
+    assert il2.contains("\"islive\":true")
+    assert il2.contains("\"viewers\":42")
+}
+
+test "payload_of reads the cache files' data object" {
+    let bytes = std.bytes.of_str("{\"channel\":{\"name\":\"g\",\"subscribers\":712000,\"description\":\"d\",\"thumbnail\":\"t\"},\"video\":{\"id\":\"v\",\"title\":\"t2\",\"description\":\"vd\",\"published\":\"2024-03-04T18:00:30Z\",\"views\":10}}")
+    let c = std.json.Cursor.new(bytes)
+    if payload_of("youtube", mut c) is .Youtube(d) {
+        assert d.channel.name == "g"
+        assert d.channel.subscribers == 712_000
+        assert d.video.id == "v"
+        assert rfc3339(d.video.published_ms) == "2024-03-04T18:00:30Z"
+    } else {
+        assert false
+    }
+    let tbytes = std.bytes.of_str("{\"followers\":9,\"live\":true,\"viewers\":4}")
+    let tc = std.json.Cursor.new(tbytes)
+    if payload_of("twitch", mut tc) is .Twitch(d) {
+        assert d.followers == 9
+        assert d.live
+        assert d.viewers == 4
+    } else {
+        assert false
+    }
+    let xbytes = std.bytes.of_str("{\"followers\":3}")
+    let xc = std.json.Cursor.new(xbytes)
+    if payload_of("twitter", mut xc) is .Twitter(d) {
+        assert d.followers == 3
+    } else {
+        assert false
+    }
+}

@@ -1,5 +1,5 @@
 [Unit]
-Description=ibeatkids (archived gamerboy80 fan site + live API, bend2)
+Description=ibeatkids (archived gamerboy80 fan site + live API, blood)
 After=network-online.target
 Wants=network-online.target
 
@@ -8,10 +8,11 @@ Type=simple
 # adjust these to your setup
 User=CHANGE_ME
 WorkingDirectory=/opt/ibeatkids
-# Compile once at deploy: bend main.bend -o ibeatkids (clang needed at build
-# time). The binary still shells out to curl/sh, keep them on the PATH.
+# Compile once at deploy: blood build ibeatkids.main -o ibeatkids-blood
+# (run in the blood/ dir). The binary still shells out to curl, keep it on
+# the PATH.
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
-ExecStart=/opt/ibeatkids/ibeatkids -- -addr 127.0.0.1:16711
+ExecStart=/opt/ibeatkids/blood/ibeatkids-blood -addr 127.0.0.1:16711
 Restart=always
 RestartSec=5
 NoNewPrivileges=true

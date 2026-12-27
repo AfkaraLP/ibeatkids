@@ -1,0 +1,445 @@
+namespace ibeatkids
+
+// The three upstreams: the data each one yields, its fetchers and parsers
+// (the bend upstream.bend port). There is no regex engine, so each expected
+// pattern is a small scanner over the raw body.
+
+pub struct Channel {
+    name: str
+    subscribers: u64
+    description: str
+    thumbnail: str
+}
+
+pub struct Video {
+    id: str
+    title: str
+    description: str
+    published_ms: u64
+    views: u64
+}
+
+pub struct YtData { channel: Channel, video: Video }
+
+@derive(Copy, std.Eq)
+pub struct TwitchData { followers: u64, live: bool, viewers: u64 }
+
+@derive(Copy, std.Eq)
+pub struct TwitterData { followers: u64 }
+
+pub enum Payload {
+    Youtube(YtData)
+    Twitch(TwitchData)
+    Twitter(TwitterData)
+}
+
+pub fn empty_channel() -> Channel {
+    Channel { name: "", subscribers: 0, description: "", thumbnail: "" }
+}
+
+pub fn empty_video() -> Video {
+    Video { id: "", title: "", description: "", published_ms: 0, views: 0 }
+}
+
+pub fn empty_payload(name: str) -> Payload {
+    match name {
+        "youtube" => .Youtube(YtData { channel: empty_channel(), video: empty_video() })
+        "twitch" => .Twitch(TwitchData { followers: 0, live: false, viewers: 0 })
+        _ => .Twitter(TwitterData { followers: 0 })
+    }
+}
+
+// ---- constants ----
+
+fn youtube_channel_id() -> str { "UCuAj31T2G04FZkCR-6carEA" }
+fn twitch_login() -> str { "gamerboy80twitch" }
+
+// The public web-player client ID: no auth involved.
+fn twitch_client_id() -> str { "kimne78kx3ncx6brgo4mv6wki5h1ko" }
+
+// The real handle; the site styles it as @gamerboy8O.
+fn twitter_handle() -> str { "gamerboy80" }
+
+fn rss_url() -> str {
+    "https://www.youtube.com/feeds/videos.xml?channel_id=${youtube_channel_id()}"
+}
+
+fn channel_url() -> str {
+    "https://www.youtube.com/channel/${youtube_channel_id()}"
+}
+
+fn fx_url() -> str { "https://api.fxtwitter.com/${twitter_handle()}" }
+
+fn user_agent() -> str {
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+}
+
+// ---- outbound curl ----
+
+// Short timeouts on every phase (the box egresses through a slow proxy).
+fn curl(url: str, extra: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let args: Vec<str> = ["-sS", "-L", "--compressed", "--max-time", "20",
+        "--connect-timeout", "8", "--max-filesize", "4194304",
+        "-A", user_agent(), "-H", "Accept-Language: en-US,en;q=0.9"]
+    for a in extra { args.push(a.clone()) }
+    args.push(url.clone())
+    args.push("-w")
+    args.push("\n%{http_code}")
+    let cmd = std.sys.command("curl")
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 25_000_000_000)
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return .Err("${url}: curl failed to run")
+        std.sys.Nonzero { .. } => return .Err("${url}: curl failed")
+    }
+    // A killed child reports the signal instead of its own exit.
+    if out.timed_out { return .Err("${url}: timed out") }
+    match out.status {
+        .Code { code: 0 } => {}
+        .Code { code } => {
+            let err = out.stderr.trim()
+            if err.len() > 0 { return .Err(err) }
+            return .Err("${url}: curl exit $code")
+        }
+        _ => {
+            let err = out.stderr.trim()
+            if err.len() > 0 { return .Err(err) }
+            return .Err("${url}: curl failed")
+        }
+    }
+    // The body, then "\n<http status>" from -w.
+    let text = out.stdout
+    let nl = rfind_byte(text, 10)
+    let code_s = match nl {
+        .Some(i) => text[i + 1..]
+        .None => ""
+    }
+    let code = std.num.parse_u64(code_s.trim()) ?? 0
+    let body = match nl { .Some(i) => text[0..i].clone(), .None => "" }
+    if code != 200 { return .Err("${url}: HTTP $code") }
+    .Ok(body)
+}
+
+// The last byte-index of byte `b` in `s`.
+fn rfind_byte(s: str, b: u8) -> Option<u64> {
+    let i = s.len()
+    loop {
+        if i == 0 { return .None }
+        i -= 1
+        if s.byte(i) == b { return .Some(i) }
+    }
+}
+
+// ---- YouTube: the RSS feed ----
+
+// The text of the first <tag>…</tag> (no nested markup), entities decoded.
+fn xml_text(s: str, tag: str) -> Option<str> {
+    match seek(s, "<${tag}>") {
+        .Some(rest) => .Some(unescape(until(rest, "<")))
+        .None => .None
+    }
+}
+
+// "687K", "1.2M", "12,345" -> an integer, rounded like Go's int64(f*mult+0.5).
+fn parse_abbrev(s: str, mult: u64) -> Option<u64> {
+    let joined0 = s.replace(",", "")
+    let (int_part, frac_part) = split_once(joined0, ".")
+    if int_part.len() == 0 { return .None }
+    let joined = "${int_part}${frac_part}"
+    match parse_u64_opt(joined) {
+        .Some(n) => {
+            let scale = pow10(frac_part.len())
+            // round half up: (n*mult*2 + scale) / (scale*2)
+            .Some((n * mult * 2 + scale) / (scale * 2))
+        }
+        .None => .None
+    }
+}
+
+fn pow10(n: u64) -> u64 {
+    let p = 1
+    for _ in 0..n { p *= 10 }
+    p
+}
+
+// (before, after) around the first `sep`, or (s, "") when it does not occur.
+pub fn split_once(s: str, sep: str) -> (str, str) {
+    match find_opt(s, sep) {
+        .Some(i) => (s[0..i].clone(), s[i + sep.len()..].clone())
+        .None => (s.clone(), "")
+    }
+}
+
+fn mult_of(c: str) -> u64 {
+    match c {
+        "K" => 1000
+        "M" => 1_000_000
+        "B" => 1_000_000_000
+        _ => 1
+    }
+}
+
+// The longest run of digits, dots and commas at the head of `s`, and the rest.
+fn num_span(s: str) -> (str, str) {
+    let i = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b >= 48 && b <= 57 || b == 46 || b == 44 { i += 1 } else { break }
+    }
+    (s[0..i].clone(), s[i..].clone())
+}
+
+// A number like "687.0" plus a K/M/B suffix, at the head of `rest`, and
+// " subscribers\"" right after it.
+fn subs_tail(num: str, rest: str) -> Option<u64> {
+    let suffix = if rest.len() > 0 { rest[0..1] } else { "" }
+    let m = mult_of(suffix)
+    let after = if m == 1 { rest } else { rest[1..] }
+    if after.starts_with(" subscribers\"") || after.starts_with(" subscriber\"") {
+        parse_abbrev(num, m)
+    } else { .None }
+}
+
+// `content":"([0-9][0-9.,]*[KMB]?) subscribers?"` in a channel page:
+// the rounded subscriber count.
+fn subs_in(s: str) -> Option<u64> {
+    let needle = "content\":\""
+    let from: u64 = 0
+    loop {
+        let p = try { s.find_from(needle, from)? } catch { _ => return .None }
+        from = p + 1
+        let (num, rest) = num_span(s[p + needle.len()..])
+        if starts_with_digit(num) {
+            match subs_tail(num, rest) {
+                .Some(n) => return .Some(n)
+                .None => continue
+            }
+        }
+    }
+}
+
+// The channel page: subscribers (rounded, as YouTube shows them), name,
+// description, avatar. First match wins for each, as Go's FindSubmatch does.
+pub fn parse_channel_page(body: str) -> Result<Channel, str> {
+    let subs = match subs_in(body) {
+        .Some(n) => n
+        .None => return .Err("subscriber count not found")
+    }
+    let meta_needle = "channelMetadataRenderer\":{\"title\":\""
+    let name = ""
+    let description = ""
+    if find_opt(body, meta_needle) is .Some(p) {
+        let at = p + meta_needle.len()
+        if jstr_raw(body, at) is .Some((raw1, i1)) {
+            if body[i1..].starts_with(",\"description\":\"") {
+                let at2 = i1 + ",\"description\":\"".len()
+                if jstr_raw(body, at2) is .Some((raw2, _)) {
+                    name = jstr_decode(raw1)
+                    description = jstr_decode(raw2)
+                }
+            }
+        }
+    }
+    let avatar_needle = "meta property=\"og:image\" content=\""
+    let thumbnail = ""
+    if find_opt(body, avatar_needle) is .Some(p) {
+        thumbnail = until(body[p + avatar_needle.len()..].clone(), "\"")
+    }
+    if name.len() == 0 { name = "gamerboy80" }
+    .Ok(Channel { name, subscribers: subs, description, thumbnail })
+}
+
+// The newest video and the channel name, from the feed (newest first).
+pub fn parse_rss(body: str) -> Result<RssItem, str> {
+    let feed_title = xml_text(body, "title") ?? ""
+    let entry = seek(body, "<entry>") ?? return .Err("feed has no entries")
+    let id = xml_text(entry, "yt:videoId") ?? return .Err("feed has no entries")
+    let title = xml_text(entry, "title") ?? ""
+    let description = xml_text(entry, "media:description") ?? ""
+    let published_s = xml_text(entry, "published") ?? ""
+    let published_ms = parse_rfc3339_ms(published_s) ?? 0
+    let views = match seek(entry, "<media:statistics views=\"") {
+        .Some(rest) => std.num.parse_u64(until(rest, "\"")) ?? 0
+        .None => 0
+    }
+    let video = Video { id, title, description, published_ms, views }
+    .Ok(RssItem { video, feed_title })
+}
+
+// Both halves of a YouTube refresh; the state merges them with the last
+// good value, since either half may fail on its own.
+pub fn fetch_youtube() -> (Result<RssItem, str>, Result<Channel, str>) needs { std.sys.Process } {
+    let rss = curl(rss_url(), [])
+    let page = curl(channel_url(), ["-H", "Cookie: ***"])
+    let video: Result<RssItem, str> = match rss {
+        .Ok(body) => parse_rss(body)
+        .Err(e) => .Err(e)
+    }
+    let channel: Result<Channel, str> = match page {
+        .Ok(body) => parse_channel_page(body)
+        .Err(e) => .Err(e)
+    }
+    (video, channel)
+}
+
+// ---- Twitch ----
+
+fn twitch_body() -> str {
+    "{\"query\":\"query{user(login:\\\"${twitch_login()}\\\"){followers{totalCount} stream{id viewersCount}}}\"}"
+}
+
+// One unauthenticated GQL query gets followers and live status.
+pub fn fetch_twitch() -> Result<TwitchData, str> needs { std.sys.Process } {
+    match curl("https://gql.twitch.tv/gql",
+        ["-H", "Client-ID: ${twitch_client_id()}", "-H", "Content-Type: application/json",
+         "--data-binary", twitch_body()]) {
+        .Ok(body) => parse_twitch(body)
+        .Err(e) => .Err(e)
+    }
+}
+
+fn jf_opt(mut c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let sub = try { c.field(key)? } catch { _ => return .None }
+    .Some(sub)
+}
+
+fn jf_index_opt(mut c: std.json.Cursor, i: u64) -> Option<std.json.Cursor> {
+    let sub = try { c.index(i)? } catch { _ => return .None }
+    .Some(sub)
+}
+
+fn parse_twitch(body: str) -> Result<TwitchData, str> {
+    let bytes = std.bytes.of_str(body)
+    try {
+        let c = std.json.Cursor.new(bytes)
+        if jf_opt(mut c, "errors") is .Some(errs) {
+            let ee = errs
+            if jf_index_opt(mut ee, 0) is .Some(first) {
+                let first = first
+                let m = first.field("message")?
+                let msg = m.as_str()?
+                return .Err("gql: ${msg}")
+            }
+        }
+        let data = c.field("data")?
+        let user = match jf_opt(mut data, "user") {
+            .Some(u) => u
+            .None => return .Err("gql: user not found")
+        }
+        let followers = user.field("followers")?
+        let count = followers.field("totalCount")?.as_u64()?
+        let stream = user.field("stream")?
+        let d = if stream.kind()? is .Null {
+            TwitchData { followers: count, live: false, viewers: 0 }
+        } else {
+            let viewers = stream.field("viewersCount")?.as_u64()?
+            TwitchData { followers: count, live: true, viewers }
+        }
+        .Ok(d)
+    } catch { _ => return .Err("gql: invalid json") }
+}
+
+// ---- Twitter / X ----
+
+// FxTwitter intermittently answers 404 "User not found": three tries.
+pub fn fetch_twitter() -> Result<TwitterData, str> needs { std.sys.Process } {
+    let errs: Vec<str> = []
+    for attempt in 0..3 {
+        match try_twitter() {
+            .Ok(d) => return .Ok(d)
+            .Err(e) => errs.push("fxtwitter attempt ${(attempt + 1)}: ${e}")
+        }
+    }
+    let joined = ""
+    for e in errs {
+        if joined.len() > 0 { joined.push("\n") }
+        joined.push(e)
+    }
+    .Err(joined)
+}
+
+fn try_twitter() -> Result<TwitterData, str> needs { std.sys.Process } {
+    match curl(fx_url(), []) {
+        .Ok(body) => parse_fx(body)
+        .Err(e) => .Err(e)
+    }
+}
+
+fn parse_fx(body: str) -> Result<TwitterData, str> {
+    let bytes = std.bytes.of_str(body)
+    let d = try {
+        let c = std.json.Cursor.new(bytes)
+        let user = c.field("user")?
+        let f = user.field("followers")?.as_u64()?
+        if f == 0 { return .Err("no user in response") }
+        TwitterData { followers: f }
+    } catch { _ => return .Err("no user in response") }
+    .Ok(d)
+}
+
+// ---- the texture pack (download.bend) ----
+
+pub fn pack_page_url() -> str {
+    "https://www.mediafire.com/download/ia8x51jabwy6bka/1.8+AciDicBliTzz+Short+Sword+Pack+By+TBNRnorton.zip"
+}
+
+pub fn pack_link_ttl() -> u64 { 300_000 }
+
+// "download[0-9]*.mediafire.com/" at the head of `s`.
+fn mediafire_host(s: str) -> bool {
+    if !s.starts_with("download") { return false }
+    let rest = s[8..]
+    let i = 0
+    loop {
+        if i >= rest.len() { return false }
+        let b = rest.byte(i)
+        if b >= 48 && b <= 57 { i += 1 } else { break }
+    }
+    rest[i..].starts_with(".mediafire.com/")
+}
+
+// An http(s) mediafire download URL at the head of `s`.
+fn mediafire_link(move s: str) -> Option<str> {
+    let rest = if s.starts_with("https://") { s[8..] }
+        else if s.starts_with("http://") { s[7..] }
+        else { return .None }
+    if !mediafire_host(rest) { return .None }
+    if rest.len() <= 1 { return .None }
+    .Some(s)
+}
+
+// The download button's link (`href="…"`), entities decoded; the page emits
+// http:// and the same host serves https.
+pub fn parse_pack_page(body: str) -> Result<str, str> {
+    let needle = "href=\"http"
+    let from: u64 = 0
+    loop {
+        let p = try { body.find_from(needle, from)? } catch { _ => return .Err("download button not found on MediaFire page") }
+        from = p + 1
+        let url = until(body[p + 6..].clone(), "\"")
+        if mediafire_link(move url) is .Some(link) {
+            let fixed = unescape(link)
+            // bend replaced only the first occurrence.
+            return .Ok(replace_first(fixed, "http://", "https://"))
+        }
+    }
+}
+
+fn replace_first(s: str, from: str, to: str) -> str {
+    match find_opt(s, from) {
+        .Some(i) => {
+            let out = s[0..i].clone()
+            out.push(to)
+            out.push(s[i + from.len()..].clone())
+            out
+        }
+        .None => s.clone()
+    }
+}
+
+// A fresh direct link for /download/shortsword.
+pub fn resolve_pack() -> Result<str, str> needs { std.sys.Process } {
+    let body = curl(pack_page_url(), [])?
+    parse_pack_page(body)
+}

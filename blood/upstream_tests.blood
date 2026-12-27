@@ -1,0 +1,91 @@
+namespace ibeatkids
+
+test "abbrev numbers round like Go" {
+    assert parse_abbrev("687", 1000) == .Some(687_000)
+    assert parse_abbrev("1.2", 1_000_000) == .Some(1_200_000)
+    assert parse_abbrev("12,345", 1) == .Some(12_345)
+    assert parse_abbrev("712.0", 1000) == .Some(712_000)
+    assert parse_abbrev("", 1000) is .None
+}
+
+const RSS_FIXTURE: str = r#"<?xml version="1.0"?><feed><title>gamerboy80</title><entry><yt:videoId>bkQnW7y9Iqg</yt:videoId><title>confronting a HACKUSATOR</title><media:description>prot 5 in bedwars &amp; more</media:description><published>2024-03-04T18:00:30Z</published><media:statistics views="57840"/></entry></feed>"#
+
+const PAGE_FIXTURE: str = r#"<html><head><meta property="og:image" content="https://yt3.example/avatar.jpg"></head><body><script>ytcfg({"data":"x"});</script>"channelMetadataRenderer":{"title":"gamerboy80","description":"i play bedwars"} "content":"1.2M subscribers" more "content":"garbage here"</body></html>"#
+
+test "parse_rss reads the newest video and the feed title" {
+    if parse_rss(RSS_FIXTURE) is .Ok(item) {
+        assert item.feed_title == "gamerboy80"
+        assert item.video.id == "bkQnW7y9Iqg"
+        assert item.video.title == "confronting a HACKUSATOR"
+        assert item.video.description == "prot 5 in bedwars & more"
+        assert item.video.views == 57_840
+        assert rfc3339(item.video.published_ms) == "2024-03-04T18:00:30Z"
+    } else {
+        assert false
+    }
+    assert parse_rss("<feed><title>x</title></feed>") is .Err("feed has no entries")
+}
+
+
+test "parse_channel_page reads subs, metadata and avatar" {
+    if parse_channel_page(PAGE_FIXTURE) is .Ok(c) {
+        assert c.subscribers == 1_200_000
+        assert c.name == "gamerboy80"
+        assert c.description == "i play bedwars"
+        assert c.thumbnail == "https://yt3.example/avatar.jpg"
+    } else {
+        assert false
+    }
+    assert parse_channel_page("<html>nothing</html>") is .Err("subscriber count not found")
+}
+
+test "parse_channel_page falls back to the channel name" {
+    let page = "\"content\":\"687K subscribers\" \"channelMetadataRenderer\":{\"title\":\"\",\"description\":\"\"}"
+    if parse_channel_page(page) is .Ok(c) {
+        assert c.subscribers == 687_000
+        assert c.name == "gamerboy80"
+    } else {
+        assert false
+    }
+}
+
+test "twitch gql parses followers, live and viewers" {
+    let live = parse_twitch("{\"data\":{\"user\":{\"followers\":{\"totalCount\":188291},\"stream\":{\"id\":\"x\",\"viewersCount\":4213}}}}")
+    if live is .Ok(d) {
+        assert d.followers == 188_291
+        assert d.live
+        assert d.viewers == 4213
+    } else {
+        assert false
+    }
+    let offline = parse_twitch("{\"data\":{\"user\":{\"followers\":{\"totalCount\":188291},\"stream\":null}}}")
+    if offline is .Ok(d) {
+        assert d.followers == 188_291
+        assert !d.live
+        assert d.viewers == 0
+    } else {
+        assert false
+    }
+}
+
+test "twitch errors beat the data, and bad json fails" {
+    assert parse_twitch("{\"errors\":[{\"message\":\"hub\"}],\"data\":null}") is .Err("gql: hub")
+    assert parse_twitch("{\"data\":{}}") is .Err("gql: user not found")
+    assert parse_twitch("not json") is .Err("gql: invalid json")
+}
+
+test "fxtwitter reads the follower count" {
+    assert parse_fx("{\"user\":{\"followers\":1234}}") == .Ok(TwitterData { followers: 1234 })
+    assert parse_fx("{\"user\":{\"followers\":0}}") is .Err("no user in response")
+    assert parse_fx("{}") is .Err("no user in response")
+    assert parse_fx("oops") is .Err("no user in response")
+}
+
+test "the mediafire link scanner validates the host and upgrades to https" {
+    let page = "<a href=\"http://download948.mediafire.com/abc/1.8+pack.zip\" ref=\"x\">dl</a>"
+    assert parse_pack_page(page) == .Ok("https://download948.mediafire.com/abc/1.8+pack.zip")
+    assert parse_pack_page("<a href=\"https://evil.example/x.zip\">dl</a>")
+        is .Err("download button not found on MediaFire page")
+    assert parse_pack_page("<html>nothing</html>")
+        is .Err("download button not found on MediaFire page")
+}

@@ -3,3 +3,5 @@ ibeatkids-server
 results/
 result
 heaptrack.*
+blood/.blood/
+blood/ibeatkids-blood

@@ -1,0 +1,455 @@
+namespace ibeatkids
+
+// Cached upstreams (the bend cache.bend port). Each source lives in memory
+// and in data/<name>.json; a failed refresh never overwrites the last good
+// value.
+//
+//   live:  the last refresh succeeded
+//   stale: the last refresh failed (or the disk cache is not yet confirmed
+//          this run), so the last good data is served
+//   seed:  never fetched successfully; serving the archived 2024 snapshot
+
+pub fn refresh_ms() -> u64 { 300_000 }
+
+pub struct Src {
+    payload: Payload
+    fetched: u64
+    upstream: str
+    status: str
+    last_err: str
+    last_try: u64
+}
+
+pub struct State {
+    youtube: Src
+    twitch: Src
+    twitter: Src
+    pack_link: str
+    pack_at: u64
+}
+
+fn empty_src(name: str) -> Src {
+    Src { payload: empty_payload(name), fetched: 0, upstream: "", status: "seed",
+          last_err: "", last_try: 0 }
+}
+
+fn empty_state() -> State {
+    State { youtube: empty_src("youtube"), twitch: empty_src("twitch"),
+            twitter: empty_src("twitter"), pack_link: "", pack_at: 0 }
+}
+
+// The shared state: filled by init before the server starts, read and folded
+// by the request handlers.
+pub shareable service Store {
+    fn init(move s: State)
+    fn get() -> State
+    fn put_src(name: str, move src: Src)
+    fn put_pack(move link: str, at: u64)
+    // Marks `name` about to be refreshed if its last try is at least
+    // refresh_ms old; answers whether this caller owns the refresh.
+    fn claim(name: str, now: u64) -> bool
+}
+
+pub layer Store.Memory: Store {
+    let cell: std.sync.Shared<std.sync.Mutex<State>> =
+        std.sync.Shared.new_mutex<State>(empty_state())
+
+    fn init(move s: State) {
+        std.sync.Shared.with_mutex(cell, { mut st => {
+            st.youtube = s.youtube.clone()
+            st.twitch = s.twitch.clone()
+            st.twitter = s.twitter.clone()
+            st.pack_link = s.pack_link.clone()
+            st.pack_at = s.pack_at
+        }})
+    }
+
+    fn get() -> State {
+        std.sync.Shared.with_mutex(cell, { st => st.clone() })
+    }
+
+    fn put_src(name: str, move src: Src) {
+        std.sync.Shared.with_mutex(cell, { mut st => match name {
+            "youtube" => st.youtube = src
+            "twitch" => st.twitch = src
+            _ => st.twitter = src
+        }})
+    }
+
+    fn put_pack(move link: str, at: u64) {
+        std.sync.Shared.with_mutex(cell, { mut st => {
+            st.pack_link = link
+            st.pack_at = at
+        }})
+    }
+
+    fn claim(name: str, now: u64) -> bool {
+        std.sync.Shared.with_mutex(cell, { mut st => {
+            let last = match name {
+                "youtube" => st.youtube.last_try
+                "twitch" => st.twitch.last_try
+                _ => st.twitter.last_try
+            }
+            if now >= last && now - last < refresh_ms() { return false }
+            match name {
+                "youtube" => st.youtube.last_try = now
+                "twitch" => st.twitch.last_try = now
+                _ => st.twitter.last_try = now
+            }
+            true
+        }})
+    }
+}
+
+// Where last-good responses get cached (-data, default "data").
+fn data_dir() -> str needs { CfgSvc } {
+    CfgSvc.get().data
+}
+
+// A successful fetch: the new data and the upstream that produced it.
+pub struct Fresh { payload: Payload, upstream: str }
+
+fn stale_of(status: str) -> str {
+    if status == "live" { return "stale" }
+    status.clone()
+}
+
+// Folds a refresh into a source: (new source, the log line, whether to
+// persist).
+pub fn apply(move src: Src, r: Result<Fresh, str>, now: u64) -> (Src, str, bool) {
+    match r {
+        .Err(e) => {
+            let status = stale_of(src.status)
+            let line = "${src_src_name(src)}: refresh failed (serving ${status}): ${e}"
+            let s = Src { payload: src.payload, fetched: src.fetched, upstream: src.upstream,
+                          status, last_err: e.clone(), last_try: now }
+            (s, line, false)
+        }
+        .Ok(f) => {
+            let line = "${src_src_name(src)}: refreshed via ${f.upstream}"
+            let s = Src { payload: f.payload.clone(), fetched: now, upstream: f.upstream.clone(),
+                          status: "live", last_err: "", last_try: now }
+            (s, line, true)
+        }
+    }
+}
+
+fn src_src_name(src: Src) -> str {
+    match src.payload {
+        .Youtube(_) => "youtube"
+        .Twitch(_) => "twitch"
+        .Twitter(_) => "twitter"
+    }
+}
+
+// ---- the YouTube merge ----
+
+// The newest video, and the feed's <title> (the channel name).
+pub struct RssItem { video: Video, feed_title: str }
+
+// YouTube's two halves over the last good value: the feed gives the video
+// (and the channel name), the channel page the rest of the channel.
+pub fn merge_youtube(prev: Src, move rss: Result<RssItem, str>, move channel: Result<Channel, str>)
+        -> Result<Fresh, str> {
+    let used: Vec<str> = []
+    let errs: Vec<str> = []
+    let d = match prev.payload {
+        .Youtube(d) => d.clone()
+        _ => YtData { channel: empty_channel(), video: empty_video() }
+    }
+    match move rss {
+        .Ok(item) => {
+            d.video = item.video
+            if item.feed_title.len() > 0 { d.channel.name = item.feed_title }
+            used.push("rss")
+        }
+        .Err(e) => errs.push("rss: ${e}")
+    }
+    match move channel {
+        .Ok(c) => {
+            d.channel = c
+            used.push("channel-page")
+        }
+        .Err(e) => errs.push("channel page: ${e}")
+    }
+    if used.len() == 0 {
+        return .Err(join_strs(errs, "\n"))
+    }
+    let label = join_strs(used, "+")
+    if errs.len() > 0 {
+        label.push(" (partial: ${join_strs(errs, "\n")})")
+    }
+    .Ok(Fresh { payload: .Youtube(d), upstream: label })
+}
+
+fn join_strs(xs: Vec<str>, sep: str) -> str {
+    let out = ""
+    for x in xs {
+        if out.len() > 0 { out.push(sep) }
+        out.push(x)
+    }
+    out
+}
+
+// ---- loading ----
+
+fn cf_obj(mut c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let sub = try { c.field(key)? } catch { _ => return .None }
+    .Some(sub)
+}
+
+fn cf_str(mut c: std.json.Cursor, key: str) -> Option<str> {
+    let sub = try { c.field(key)? } catch { _ => return .None }
+    let s = try { sub.as_str()? } catch { _ => return .None }
+    .Some(s)
+}
+
+fn cf_u64(mut c: std.json.Cursor, key: str) -> Option<u64> {
+    let sub = try { c.field(key)? } catch { _ => return .None }
+    let n = try { sub.as_u64()? } catch { _ => return .None }
+    .Some(n)
+}
+
+fn cf_bool(mut c: std.json.Cursor, key: str) -> Option<bool> {
+    let sub = try { c.field(key)? } catch { _ => return .None }
+    let b = try { sub.as_bool()? } catch { _ => return .None }
+    .Some(b)
+}
+
+// The `data` object of a cache file, for the source called `name`.
+fn payload_of(name: str, mut c: std.json.Cursor) -> Payload {
+    match name {
+        "youtube" => {
+            let channel = empty_channel()
+            let video = empty_video()
+            if cf_obj(mut c, "channel") is .Some(ch) {
+                let cc = ch
+                if cf_str(mut cc, "name") is .Some(v) { channel.name = v }
+                if cf_u64(mut cc, "subscribers") is .Some(v) { channel.subscribers = v }
+                if cf_str(mut cc, "description") is .Some(v) { channel.description = v }
+                if cf_str(mut cc, "thumbnail") is .Some(v) { channel.thumbnail = v }
+            }
+            if cf_obj(mut c, "video") is .Some(vi) {
+                let vv = vi
+                if cf_str(mut vv, "id") is .Some(v) { video.id = v }
+                if cf_str(mut vv, "title") is .Some(v) { video.title = v }
+                if cf_str(mut vv, "description") is .Some(v) { video.description = v }
+                if cf_str(mut vv, "published") is .Some(v) { video.published_ms = parse_rfc3339_ms(v) ?? 0 }
+                if cf_u64(mut vv, "views") is .Some(v) { video.views = v }
+            }
+            .Youtube(YtData { channel, video })
+        }
+        "twitch" => {
+            let d = TwitchData { followers: 0, live: false, viewers: 0 }
+            if cf_u64(mut c, "followers") is .Some(v) { d.followers = v }
+            if cf_bool(mut c, "live") is .Some(true) { d.live = true }
+            if cf_u64(mut c, "viewers") is .Some(v) { d.viewers = v }
+            .Twitch(d)
+        }
+        _ => {
+            let f = cf_u64(mut c, "followers") ?? 0
+            .Twitter(TwitterData { followers: f })
+        }
+    }
+}
+
+// Overlays the cache file at `path` on `src` (bend's from_json): data,
+// fetchedAt, upstream. `status` is what serving this file means.
+fn overlay(move src: Src, path: str, move status: str) -> Src needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return src }
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes)
+    let name = src_src_name(src)
+    let payload = match cf_obj(mut c, "data") {
+        .Some(d) => {
+            let dd = d
+            payload_of(name, mut dd)
+        }
+        .None => return src
+    }
+    let fetched = match cf_str(mut c, "fetchedAt") {
+        .Some(s) => parse_rfc3339_ms(s) ?? 0
+        .None => 0
+    }
+    let upstream = cf_str(mut c, "upstream") ?? ""
+    Src { payload, fetched, upstream, status, last_err: src.last_err.clone(), last_try: src.last_try }
+}
+
+fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+// The archived snapshot from seed/state/, then <data>/<name>.json over it.
+pub fn load_src(move name: str, data_dir: str) -> Src needs { std.sys.Fs, std.sys.Stdio } {
+    let src = empty_src(name)
+    let seed_path = "seed/state/${name}.json"
+    let cache_path = "${data_dir}/${name}.json"
+    if fs_exists(seed_path) {
+        let src = overlay(src, seed_path, "seed")
+        if fs_exists(cache_path) {
+            overlay(src, cache_path, "stale")
+        } else {
+            src
+        }
+    } else {
+        std.sys.Stdio.eprintln("${name}: seed: cannot read seed/state/${name}.json")
+        if fs_exists(cache_path) {
+            overlay(src, cache_path, "stale")
+        } else {
+            src
+        }
+    }
+}
+
+pub fn load_state(data_dir: str) -> State needs { std.sys.Fs, std.sys.Stdio } {
+    State { youtube: load_src("youtube", data_dir), twitch: load_src("twitch", data_dir),
+            twitter: load_src("twitter", data_dir), pack_link: "", pack_at: 0 }
+}
+
+// ---- JSON output ----
+
+// A tiny JSON value for the fixed shapes this server writes.
+pub enum J {
+    S(str)
+    N(u64)
+    B(bool)
+    O(Vec<(str, J)>)
+}
+
+fn j_encode_compact(mut b: std.bytes.Bytes, v: J) {
+    match v {
+        // push_str_with writes the value with its surrounding quotes
+        .S(s) => std.json.push_str_with(mut b, s, std.json.PutStrOptions {})
+        .N(n) => b.push_u64(n)
+        .B(x) => {
+            if x { b.push_str("true") } else { b.push_str("false") }
+        }
+        .O(fs) => {
+            b.push_str("{")
+            let first = true
+            for (k, fv) in fs {
+                if !first { b.push_str(",") }
+                first = false
+                b.push_str("\"")
+                b.push_str(k)
+                b.push_str("\":")
+                j_encode_compact(mut b, fv)
+            }
+            b.push_str("}")
+        }
+    }
+}
+
+fn j_encode_pretty(mut b: std.bytes.Bytes, v: J, level: u64) {
+    match v {
+        .O(fs) if fs.len() > 0 => {
+            b.push_str("{\n")
+            let first = true
+            for (k, fv) in fs {
+                if !first { b.push_str(",\n") }
+                first = false
+                indent(mut b, level + 1)
+                b.push_str("\"")
+                b.push_str(k)
+                b.push_str("\": ")
+                j_encode_pretty(mut b, fv, level + 1)
+            }
+            b.push_str("\n")
+            indent(mut b, level)
+            b.push_str("}")
+        }
+        .O(_) => b.push_str("{}")
+        other => j_encode_compact(mut b, other)
+    }
+}
+
+fn indent(mut b: std.bytes.Bytes, level: u64) {
+    for _ in 0..level { b.push_str("  ") }
+}
+
+pub fn j_to_str(v: J) -> str {
+    let b = std.bytes.Bytes.new()
+    j_encode_compact(mut b, v)
+    b.to_str() ?? ""
+}
+
+pub fn j_to_pretty(v: J) -> str {
+    let b = std.bytes.Bytes.new()
+    j_encode_pretty(mut b, v, 0)
+    b.to_str() ?? ""
+}
+
+fn j_o(move fs: Vec<(str, J)>) -> J { .O(fs) }
+
+fn channel_json(c: Channel) -> J {
+    j_o([
+        ("name", .S(c.name.clone())),
+        ("subscribers", .N(c.subscribers)),
+        ("description", .S(c.description.clone())),
+        ("thumbnail", .S(c.thumbnail.clone())),
+    ])
+}
+
+fn video_json(v: Video) -> J {
+    j_o([
+        ("id", .S(v.id.clone())),
+        ("title", .S(v.title.clone())),
+        ("description", .S(v.description.clone())),
+        ("published", .S(rfc3339(v.published_ms))),
+        ("views", .N(v.views)),
+    ])
+}
+
+pub fn payload_json(p: Payload) -> J {
+    match p {
+        .Youtube(d) => j_o([("channel", channel_json(d.channel)), ("video", video_json(d.video))])
+        .Twitch(d) => j_o([
+            ("followers", .N(d.followers)),
+            ("live", .B(d.live)),
+            ("viewers", .N(d.viewers)),
+        ])
+        .Twitter(d) => j_o([("followers", .N(d.followers))])
+    }
+}
+
+// data/<name>.json's shape: {data, fetchedAt, upstream}, indented.
+pub fn state_json(src: Src) -> str {
+    j_to_pretty(j_o([
+        ("data", payload_json(src.payload)),
+        ("fetchedAt", .S(rfc3339_ms(src.fetched))),
+        ("upstream", .S(src.upstream.clone())),
+    ]))
+}
+
+// One source in /api/status (empty upstream and lastError are omitted).
+pub fn status_json(src: Src) -> J {
+    let fs: Vec<(str, J)> = [("status", .S(src.status.clone()))]
+    if src.upstream.len() > 0 { fs.push(("upstream", .S(src.upstream.clone()))) }
+    fs.push(("fetchedAt", .S(rfc3339_ms(src.fetched))))
+    fs.push(("lastTry", .S(rfc3339_ms(src.last_try))))
+    if src.last_err.len() > 0 { fs.push(("lastError", .S(src.last_err.clone()))) }
+    j_o(fs)
+}
+
+// ---- persisting ----
+
+// Writes data/<name>.json atomically (a temp file, then mv).
+pub fn persist(src: Src) needs { CfgSvc, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let name = src_src_name(src)
+    let tmp = "${data_dir()}/.tmp-${name}.json"
+    let path = "${data_dir()}/${name}.json"
+    try { std.sys.write_text(tmp, state_json(src))? } catch { e => std.sys.Stdio.eprintln("persist ${path}: $e") }
+    let cmd = std.sys.command("mv")
+    std.sys.arg(mut cmd, tmp)
+    std.sys.arg(mut cmd, path)
+        let _mv = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("persist ${path}: mv failed")
+            std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+        }
+        std.sys.Nonzero { .. } => {
+            std.sys.Stdio.eprintln("persist ${path}: mv failed")
+            std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+        }
+    }
+}
